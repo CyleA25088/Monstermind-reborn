@@ -60,6 +60,9 @@ var context_building := -1
 var context_road := Vector2i(-1, -1)
 var context_position := Vector2.ZERO
 var move_mode := false
+var move_preview_grid := Vector2i(-1, -1)
+var move_preview_valid := false
+var move_drag_active := false
 var monster_preview_grid := Vector2i(-1, -1)
 var active_facilities := 0
 var total_facilities := 0
@@ -194,6 +197,9 @@ func _make_city() -> void:
 	placement_item = ""
 	context_open = false
 	move_mode = false
+	move_preview_grid = Vector2i(-1, -1)
+	move_preview_valid = false
+	move_drag_active = false
 	build_phase = true
 	selected_card = "home"
 	adviser = "Starter town ready. Buy a building, then click an empty city cell to place it."
@@ -256,6 +262,8 @@ func _draw_map() -> void:
 	])
 	draw_colored_polygon(outline, Color("#b9df79"))
 	draw_polyline(PackedVector2Array([outline[0], outline[1], outline[2], outline[3], outline[0]]), Color("#75b66b"), 2.0)
+	if move_mode:
+		_draw_move_grid()
 	_draw_roads()
 	if selected_card == "ape" and not tutorial and monster_preview_grid.x >= 0:
 		for path_cell in _monster_path_cells(monster_preview_grid):
@@ -264,6 +272,8 @@ func _draw_map() -> void:
 			draw_polyline(PackedVector2Array([highlight[0], highlight[1], highlight[2], highlight[3], highlight[0]]), Color(0.1, 0.85, 0.9, 0.62), 2.0)
 	for b in buildings:
 		_draw_building(b)
+	if move_mode:
+		_draw_move_preview()
 	for m in monsters:
 		_draw_monster(m)
 	for p in particles:
@@ -285,6 +295,32 @@ func _draw_roads() -> void:
 		# the raised road edge used by the reference game.
 		var lane: PackedVector2Array = _tile_polygon(cell, Vector2(0, 1))
 		draw_polyline(PackedVector2Array([lane[0], lane[1], lane[2], lane[3], lane[0]]), Color("#aab2aa"), 2.0)
+
+func _draw_move_grid() -> void:
+	# Moving is a placement action, so make every valid map cell visible while
+	# the tool is active instead of making the player infer the isometric grid.
+	for y in ROWS:
+		for x in COLS:
+			var tile := _tile_polygon(Vector2i(x, y))
+			draw_colored_polygon(tile, Color(0.20, 0.55, 0.78, 0.07))
+			draw_polyline(PackedVector2Array([tile[0], tile[1], tile[2], tile[3], tile[0]]), Color(0.18, 0.48, 0.66, 0.48), 1.0)
+
+func _move_footprint() -> Vector2i:
+	if context_type == "building" and context_building >= 0 and context_building < buildings.size():
+		return buildings[context_building].get("footprint", Vector2i.ONE)
+	return Vector2i.ONE
+
+func _draw_move_preview() -> void:
+	if move_preview_grid == Vector2i(-1, -1):
+		return
+	var preview_color := Color(0.10, 0.70, 0.92, 0.34) if move_preview_valid else Color(0.92, 0.20, 0.18, 0.38)
+	var outline_color := Color(0.20, 0.86, 1.0, 0.95) if move_preview_valid else Color(1.0, 0.32, 0.25, 0.95)
+	var footprint := _move_footprint()
+	for y in footprint.y:
+		for x in footprint.x:
+			var tile := _tile_polygon(move_preview_grid + Vector2i(x, y), Vector2(0, -1))
+			draw_colored_polygon(tile, preview_color)
+			draw_polyline(PackedVector2Array([tile[0], tile[1], tile[2], tile[3], tile[0]]), outline_color, 2.5)
 
 func _tile_polygon(grid: Vector2i, offset := Vector2.ZERO) -> PackedVector2Array:
 	var center := _iso(grid) + offset
@@ -808,15 +844,60 @@ func _collect_context_target() -> void:
 	numbers.append({"pos": _iso(building.grid) + Vector2(-15, -55), "value": amount, "life": 0.8})
 	adviser = "Collected %d %s from %s." % [amount, building.produces.to_upper(), building.label]
 
-func _grid_from_mouse(mouse: Vector2) -> Vector2i:
+func _grid_from_mouse_unbounded(mouse: Vector2) -> Vector2i:
 	var local := mouse - _origin()
 	var projected_x := local.x / TILE.x
 	var projected_y := local.y / TILE.y
-	var candidate := Vector2i(round((projected_x + projected_y) * 0.5), round((projected_y - projected_x) * 0.5))
+	return Vector2i(round((projected_x + projected_y) * 0.5), round((projected_y - projected_x) * 0.5))
+
+func _grid_from_mouse(mouse: Vector2) -> Vector2i:
+	var candidate := _grid_from_mouse_unbounded(mouse)
 	if candidate.x < 0 or candidate.x >= COLS or candidate.y < 0 or candidate.y >= ROWS:
 		return Vector2i(-1, -1)
 	var tile := _tile_polygon(candidate)
 	return candidate if Geometry2D.is_point_in_polygon(mouse, tile) else Vector2i(-1, -1)
+
+func _is_move_target_valid(grid: Vector2i) -> bool:
+	if context_type == "road":
+		if grid.x < 0 or grid.x >= COLS or grid.y < 0 or grid.y >= ROWS:
+			return false
+		return (grid == context_road or grid not in road_cells) and not _occupied_by_building(grid)
+	if context_type == "building" and context_building >= 0 and context_building < buildings.size():
+		return not _building_area_occupied(grid, _move_footprint(), context_building)
+	return false
+
+func _update_move_preview(mouse: Vector2) -> void:
+	move_preview_grid = _grid_from_mouse_unbounded(mouse)
+	# Keep the visual footprint under the cursor even at the map edge, but only
+	# accept a release when the cursor is actually over a board cell.
+	move_preview_valid = _grid_from_mouse(mouse) != Vector2i(-1, -1) and _is_move_target_valid(move_preview_grid)
+	queue_redraw()
+
+func _clear_move_state() -> void:
+	move_mode = false
+	move_drag_active = false
+	move_preview_grid = Vector2i(-1, -1)
+	move_preview_valid = false
+	context_type = ""
+	context_road = Vector2i(-1, -1)
+	context_building = -1
+	queue_redraw()
+
+func _finish_move() -> void:
+	if not move_preview_valid:
+		adviser = "That highlighted space is blocked. Drag to a blue footprint, or right-click to cancel."
+		return
+	if context_type == "road":
+		road_cells.erase(context_road)
+		road_cells.append(move_preview_grid)
+	elif context_type == "building" and context_building >= 0 and context_building < buildings.size():
+		buildings[context_building].grid = move_preview_grid
+	else:
+		adviser = "That item can no longer be moved."
+		_clear_move_state()
+		return
+	adviser = "Item moved."
+	_clear_move_state()
 
 func _occupied(grid: Vector2i) -> bool:
 	if grid in road_cells:
@@ -1001,6 +1082,10 @@ func _update_visuals(delta: float) -> void:
 
 func _handle_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
+		if move_mode:
+			adviser = "Move cancelled."
+			_clear_move_state()
+			return
 		quit_confirmation_open = not quit_confirmation_open
 		queue_redraw()
 		get_viewport().set_input_as_handled()
@@ -1014,10 +1099,27 @@ func _handle_input(event: InputEvent) -> void:
 				queue_redraw()
 		return
 	if event is InputEventMouseMotion:
+		if move_mode:
+			_update_move_preview(event.position)
+			return
 		if selected_card == "ape" and not tutorial and not build_phase:
 			monster_preview_grid = _grid_from_mouse(event.position)
 			queue_redraw()
 		return
+	if move_mode and event is InputEventMouseButton:
+		if event.button_index == MOUSE_BUTTON_RIGHT and event.pressed:
+			adviser = "Move cancelled."
+			_clear_move_state()
+			return
+		if event.button_index == MOUSE_BUTTON_LEFT:
+			_update_move_preview(event.position)
+			if event.pressed:
+				move_drag_active = true
+				adviser = "Drag to a blue footprint, then release to move. Right-click cancels."
+			elif move_drag_active:
+				move_drag_active = false
+				_finish_move()
+			return
 	if event is not InputEventMouseButton or not event.pressed or event.button_index != MOUSE_BUTTON_LEFT:
 		return
 	var mouse: Vector2 = event.position
@@ -1044,8 +1146,12 @@ func _handle_input(event: InputEvent) -> void:
 		menu_pos.y = clampf(menu_pos.y, 92.0, HUD_BOTTOM - 122.0)
 		if Rect2(menu_pos + Vector2(10, 34), Vector2(78, 33)).has_point(mouse):
 			move_mode = true
+			move_drag_active = false
+			move_preview_grid = Vector2i(-1, -1)
+			move_preview_valid = false
 			context_open = false
-			adviser = "Choose an empty tile to move the selected %s." % ("road cell" if context_type == "road" else "building")
+			adviser = "Move mode: drag the selected %s to a blue footprint, then release." % ("road cell" if context_type == "road" else "building")
+			queue_redraw()
 			return
 		if Rect2(menu_pos + Vector2(98, 34), Vector2(78, 33)).has_point(mouse):
 			_store_context_target()
@@ -1105,28 +1211,6 @@ func _handle_input(event: InputEvent) -> void:
 				else:
 					_buy_building_to_inventory(selected_card)
 			return
-	if move_mode:
-		var move_grid := _grid_from_mouse(mouse)
-		if move_grid.x < 0:
-			adviser = "Click inside the city grid to move the selected item."
-			return
-		if context_type == "road":
-			if move_grid in road_cells or _occupied_by_building(move_grid):
-				adviser = "That space is occupied. Choose an empty tile."
-				return
-			road_cells.erase(context_road)
-			road_cells.append(move_grid)
-		else:
-			if context_building < 0 or context_building >= buildings.size() or _building_area_occupied(move_grid, buildings[context_building].get("footprint", Vector2i.ONE), context_building):
-				adviser = "That space is occupied. Choose an empty tile."
-				return
-			buildings[context_building].grid = move_grid
-		move_mode = false
-		context_type = ""
-		context_road = Vector2i(-1, -1)
-		context_building = -1
-		adviser = "Item moved."
-		return
 	for i in buildings.size():
 		var b: Dictionary = buildings[i]
 		var collect_icon := _building_center(b) + Vector2(27, -47)
