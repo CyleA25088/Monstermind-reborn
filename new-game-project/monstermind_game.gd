@@ -54,6 +54,9 @@ var adviser := "Starter town ready. Buy a building, then click an empty city cel
 var inventory := {"mint": 0, "power": 0, "water": 0, "home": 0, "store": 0, "defense": 0, "town": 0, "road": 0, "ape": 0, "bomb": 0}
 var inventory_open := false
 var placement_item := ""
+var placement_preview_grid := Vector2i(-1, -1)
+var placement_preview_valid := false
+var placement_drag_active := false
 var context_open := false
 var context_type := ""
 var context_building := -1
@@ -195,6 +198,9 @@ func _make_city() -> void:
 
 	selected_building = -1
 	placement_item = ""
+	placement_preview_grid = Vector2i(-1, -1)
+	placement_preview_valid = false
+	placement_drag_active = false
 	context_open = false
 	move_mode = false
 	move_preview_grid = Vector2i(-1, -1)
@@ -218,8 +224,7 @@ func _card_list() -> Array:
 			{"id":"home", "name":"HOME", "cost":200, "color":Color("#db5d52"), "stat":"+4 POPULATION"},
 			{"id":"store", "name":"STORE", "cost":250, "color":Color("#9a68b5"), "stat":"+8 COINS / 40 SEC"},
 			{"id":"defense", "name":"DEFENSE TOWER", "cost":300, "color":Color("#637783"), "stat":"%d DMG / 0.75 SEC" % TOWER_DAMAGE},
-			{"id":"town", "name":"TOWN HALL", "cost":400, "color":Color("#7189aa"), "stat":"FOUND YOUR CITY"},
-			{"id":"ape", "name":"GIANT APE", "cost":450, "color":Color("#79504a"), "stat":"DAMAGE %d" % APE_DAMAGE}
+			{"id":"town", "name":"TOWN HALL", "cost":400, "color":Color("#7189aa"), "stat":"FOUND YOUR CITY"}
 		]
 	return [
 		{"id":"ape", "name":"GIANT APE", "cost":450, "color":Color("#79504a"), "stat":"DAMAGE %d" % APE_DAMAGE},
@@ -262,9 +267,10 @@ func _draw_map() -> void:
 	])
 	draw_colored_polygon(outline, Color("#b9df79"))
 	draw_polyline(PackedVector2Array([outline[0], outline[1], outline[2], outline[3], outline[0]]), Color("#75b66b"), 2.0)
-	if move_mode:
+	if move_mode or placement_item != "":
 		_draw_move_grid()
 	_draw_roads()
+	_draw_selected_tower_range()
 	if selected_card == "ape" and not tutorial and monster_preview_grid.x >= 0:
 		for path_cell in _monster_path_cells(monster_preview_grid):
 			var highlight := _tile_polygon(path_cell, Vector2(0, 1))
@@ -274,6 +280,8 @@ func _draw_map() -> void:
 		_draw_building(b)
 	if move_mode:
 		_draw_move_preview()
+	elif placement_item != "":
+		_draw_placement_preview()
 	for m in monsters:
 		_draw_monster(m)
 	for p in particles:
@@ -283,6 +291,16 @@ func _draw_map() -> void:
 			draw_circle(p.pos, 15.0 * p.life, Color(1.0, 0.25, 0.12, p.life))
 	for n in numbers:
 		draw_string(ui_font, n.pos, str(n.value), HORIZONTAL_ALIGNMENT_LEFT, -1, 18, Color("#ff4e48"))
+
+func _draw_selected_tower_range() -> void:
+	if selected_building < 0 or selected_building >= buildings.size():
+		return
+	var tower: Dictionary = buildings[selected_building]
+	if tower.kind != "gun" or tower.state == "destroyed":
+		return
+	var center := _building_center(tower)
+	draw_circle(center, TOWER_RANGE, Color(0.10, 0.58, 1.0, 0.12))
+	draw_arc(center, TOWER_RANGE, 0.0, TAU, 96, Color(0.16, 0.68, 1.0, 0.92), 2.5)
 
 func _draw_roads() -> void:
 	for cell in road_cells:
@@ -310,15 +328,30 @@ func _move_footprint() -> Vector2i:
 		return buildings[context_building].get("footprint", Vector2i.ONE)
 	return Vector2i.ONE
 
+func _placement_footprint() -> Vector2i:
+	if placement_item == "road":
+		return Vector2i.ONE
+	var catalog := _building_catalog()
+	if catalog.has(placement_item):
+		return catalog[placement_item].get("footprint", Vector2i.ONE)
+	return Vector2i.ONE
+
 func _draw_move_preview() -> void:
 	if move_preview_grid == Vector2i(-1, -1):
 		return
-	var preview_color := Color(0.10, 0.70, 0.92, 0.34) if move_preview_valid else Color(0.92, 0.20, 0.18, 0.38)
-	var outline_color := Color(0.20, 0.86, 1.0, 0.95) if move_preview_valid else Color(1.0, 0.32, 0.25, 0.95)
-	var footprint := _move_footprint()
+	_draw_footprint_preview(move_preview_grid, move_preview_valid, _move_footprint())
+
+func _draw_placement_preview() -> void:
+	if placement_preview_grid == Vector2i(-1, -1):
+		return
+	_draw_footprint_preview(placement_preview_grid, placement_preview_valid, _placement_footprint())
+
+func _draw_footprint_preview(grid: Vector2i, is_valid: bool, footprint: Vector2i) -> void:
+	var preview_color := Color(0.10, 0.70, 0.92, 0.34) if is_valid else Color(0.92, 0.20, 0.18, 0.38)
+	var outline_color := Color(0.20, 0.86, 1.0, 0.95) if is_valid else Color(1.0, 0.32, 0.25, 0.95)
 	for y in footprint.y:
 		for x in footprint.x:
-			var tile := _tile_polygon(move_preview_grid + Vector2i(x, y), Vector2(0, -1))
+			var tile := _tile_polygon(grid + Vector2i(x, y), Vector2(0, -1))
 			draw_colored_polygon(tile, preview_color)
 			draw_polyline(PackedVector2Array([tile[0], tile[1], tile[2], tile[3], tile[0]]), outline_color, 2.5)
 
@@ -440,6 +473,11 @@ func _draw_monster(m: Dictionary) -> void:
 	var source := Rect2(Vector2(column, row) * ape_frame_size, ape_frame_size)
 	var destination := Rect2(q + Vector2(-48, -92), Vector2(96, 96))
 	draw_texture_rect_region(ape_texture, destination, source)
+	var max_hp: float = maxf(float(m.get("max_hp", APE_HEALTH)), 1.0)
+	var health_ratio := clampf(float(m.get("hp", 0)) / max_hp, 0.0, 1.0)
+	var health_bar := Rect2(q + Vector2(-30, 8), Vector2(60, 6))
+	draw_rect(health_bar, Color("#3d1f23"))
+	draw_rect(Rect2(health_bar.position, Vector2(health_bar.size.x * health_ratio, health_bar.size.y)), Color("#e64e4b"))
 
 func _draw_hud() -> void:
 	var w := get_viewport_rect().size.x
@@ -622,6 +660,7 @@ func _update_monsters(delta: float) -> void:
 				m.grid = m.to_grid
 				m.pos = _iso(m.grid)
 				m.moving = false
+			monsters[i] = m
 			continue
 		var target := _building_at_cell(m.grid)
 		if target >= 0 and buildings[target].state != "destroyed":
@@ -630,6 +669,7 @@ func _update_monsters(delta: float) -> void:
 				m.cooldown = 1.05
 				m.attack_animation = 0.42
 				_damage(target, APE_DAMAGE)
+			monsters[i] = m
 			continue
 		var next_grid: Vector2i = m.grid + m.direction
 		if next_grid.x < 0 or next_grid.x >= COLS or next_grid.y < 0 or next_grid.y >= ROWS:
@@ -642,28 +682,55 @@ func _update_monsters(delta: float) -> void:
 		m.to_grid = next_grid
 		m.move_progress = 0.0
 		m.moving = true
+		monsters[i] = m
 
 func _update_defenses(delta: float) -> void:
 	# Staffed, connected towers shoot nearby Giant Apes before they can keep
 	# damaging a building. Their cooldown keeps several towers useful without
 	# making an attacker disappear immediately.
-	for tower in buildings:
-		if tower.kind != "gun" or tower.state != "intact" or not tower.active:
+	for tower_index in range(buildings.size()):
+		var tower: Dictionary = buildings[tower_index]
+		# A tower remains operational while damaged/burning. Only a destroyed
+		# tower loses its ability to fire; connection and staffing still apply.
+		if str(tower.get("kind", "")) != "gun" or str(tower.get("state", "")) == "destroyed":
 			continue
-		tower.defense_cooldown = maxf(0.0, float(tower.get("defense_cooldown", 0.0)) - delta)
-		if tower.defense_cooldown > 0.0:
+		if not _is_building_connected(tower) or not bool(tower.get("active", false)):
 			continue
-		for monster_index in range(monsters.size() - 1, -1, -1):
+
+		# Store cooldown state back by index every frame. This avoids relying on a
+		# temporary Dictionary value retaining mutations across update loops.
+		var cooldown := maxf(0.0, float(tower.get("defense_cooldown", 0.0)) - delta)
+		tower["defense_cooldown"] = cooldown
+		buildings[tower_index] = tower
+		if cooldown > 0.0:
+			continue
+
+		# Select a live monster every time the tower is ready, rather than holding
+		# a target index that becomes stale when monsters die or move out of range.
+		var target_index := -1
+		var nearest_distance := INF
+		var tower_center := _building_center(tower)
+		for monster_index in range(monsters.size()):
 			var monster: Dictionary = monsters[monster_index]
-			if _building_center(tower).distance_to(monster.pos) > TOWER_RANGE:
+			if int(monster.get("hp", 0)) <= 0:
 				continue
-			tower.defense_cooldown = TOWER_COOLDOWN
-			monster.hp -= TOWER_DAMAGE
-			particles.append({"pos": monster.pos, "life": 0.2, "kind": "hit"})
-			if monster.hp <= 0:
-				monsters.remove_at(monster_index)
-				adviser = "A Defense Tower stopped a Giant Ape."
-			break
+			var distance := tower_center.distance_to(monster.get("pos", Vector2.ZERO))
+			if distance <= TOWER_RANGE and distance < nearest_distance:
+				nearest_distance = distance
+				target_index = monster_index
+
+		if target_index < 0:
+			continue
+
+		var target: Dictionary = monsters[target_index]
+		target["hp"] = int(target.get("hp", 0)) - TOWER_DAMAGE
+		monsters[target_index] = target
+		tower["defense_cooldown"] = TOWER_COOLDOWN
+		buildings[tower_index] = tower
+		particles.append({"pos": target.get("pos", Vector2.ZERO), "life": 0.2, "kind": "hit"})
+		if int(target["hp"]) <= 0:
+			monsters.remove_at(target_index)
+			adviser = "A Defense Tower stopped a Giant Ape."
 
 func _building_at_cell(grid: Vector2i) -> int:
 	for i in buildings.size():
@@ -873,6 +940,43 @@ func _update_move_preview(mouse: Vector2) -> void:
 	move_preview_valid = _grid_from_mouse(mouse) != Vector2i(-1, -1) and _is_move_target_valid(move_preview_grid)
 	queue_redraw()
 
+func _is_inventory_placement_valid(grid: Vector2i) -> bool:
+	if placement_item == "road":
+		return grid.x >= 0 and grid.x < COLS and grid.y >= 0 and grid.y < ROWS and not _occupied(grid)
+	var catalog := _building_catalog()
+	if not catalog.has(placement_item):
+		return false
+	if placement_item == "town" and _has_town_hall_anywhere():
+		return false
+	return not _building_area_occupied(grid, _placement_footprint())
+
+func _update_placement_preview(mouse: Vector2) -> void:
+	placement_preview_grid = _grid_from_mouse_unbounded(mouse)
+	# Preserve the preview at the edge while requiring the cursor itself to be
+	# over a map cell before placement can be completed.
+	placement_preview_valid = _grid_from_mouse(mouse) != Vector2i(-1, -1) and _is_inventory_placement_valid(placement_preview_grid)
+	queue_redraw()
+
+func _clear_placement_state() -> void:
+	placement_item = ""
+	placement_drag_active = false
+	placement_preview_grid = Vector2i(-1, -1)
+	placement_preview_valid = false
+	queue_redraw()
+
+func _finish_inventory_placement() -> void:
+	if not placement_preview_valid:
+		adviser = "That highlighted space is blocked. Drag to a blue footprint, or right-click to cancel."
+		return
+	if placement_item == "road":
+		_place_road(placement_preview_grid)
+	else:
+		_place_building(placement_item, placement_preview_grid, true)
+	placement_drag_active = false
+	placement_preview_grid = Vector2i(-1, -1)
+	placement_preview_valid = false
+	queue_redraw()
+
 func _clear_move_state() -> void:
 	move_mode = false
 	move_drag_active = false
@@ -969,12 +1073,17 @@ func _buy_building_to_inventory(id: String) -> void:
 	resources.coins -= info.cost
 	inventory[id] += 1
 	placement_item = id
+	placement_preview_grid = Vector2i(-1, -1)
+	placement_preview_valid = false
+	placement_drag_active = false
 	inventory_open = false
 	if id == "road":
-		adviser = "Road bought. Click an empty city cell to place it."
+		adviser = "Road bought. Drag to a blue cell, then release to place it."
+		queue_redraw()
 		return
 	var footprint: Vector2i = info.get("footprint", Vector2i.ONE)
-	adviser = "%s bought. Click an empty %dx%d building footprint to place it." % [info.label, footprint.x, footprint.y]
+	adviser = "%s bought. Drag to a blue %dx%d footprint, then release to place it." % [info.label, footprint.x, footprint.y]
+	queue_redraw()
 
 func _buy_attack_to_inventory(id: String) -> void:
 	var attack_data := {
@@ -1086,6 +1195,10 @@ func _handle_input(event: InputEvent) -> void:
 			adviser = "Move cancelled."
 			_clear_move_state()
 			return
+		if placement_item != "":
+			adviser = "Placement cancelled."
+			_clear_placement_state()
+			return
 		quit_confirmation_open = not quit_confirmation_open
 		queue_redraw()
 		get_viewport().set_input_as_handled()
@@ -1101,6 +1214,9 @@ func _handle_input(event: InputEvent) -> void:
 	if event is InputEventMouseMotion:
 		if move_mode:
 			_update_move_preview(event.position)
+			return
+		if placement_item != "":
+			_update_placement_preview(event.position)
 			return
 		if selected_card == "ape" and not tutorial and not build_phase:
 			monster_preview_grid = _grid_from_mouse(event.position)
@@ -1119,6 +1235,17 @@ func _handle_input(event: InputEvent) -> void:
 			elif move_drag_active:
 				move_drag_active = false
 				_finish_move()
+			return
+	if placement_item != "" and event is InputEventMouseButton:
+		if event.button_index == MOUSE_BUTTON_RIGHT and event.pressed:
+			adviser = "Placement cancelled."
+			_clear_placement_state()
+			return
+		if event.button_index == MOUSE_BUTTON_LEFT and not event.pressed:
+			_update_placement_preview(event.position)
+			if placement_drag_active:
+				placement_drag_active = false
+				_finish_inventory_placement()
 			return
 	if event is not InputEventMouseButton or not event.pressed or event.button_index != MOUSE_BUTTON_LEFT:
 		return
@@ -1140,6 +1267,9 @@ func _handle_input(event: InputEvent) -> void:
 			tutorial = false
 		adviser = "Buy a building from the shop, then click an empty city cell to place it."
 		return
+	# A range indicator belongs only to the building currently under the click.
+	# Any other click clears that selection before its own action is processed.
+	selected_building = -1
 	if context_open:
 		var menu_pos := context_position
 		menu_pos.x = clampf(menu_pos.x, 8.0, get_viewport_rect().size.x - 194.0)
@@ -1171,7 +1301,11 @@ func _handle_input(event: InputEvent) -> void:
 				if inventory[entries[row]] > 0:
 					placement_item = entries[row]
 					inventory_open = false
-					adviser = "Selected %s from inventory. Click an empty city cell to place it." % entries[row].to_upper()
+					placement_preview_grid = Vector2i(-1, -1)
+					placement_preview_valid = false
+					placement_drag_active = false
+					adviser = "Selected %s from inventory. Drag to a blue footprint, then release to place it." % entries[row].to_upper()
+					queue_redraw()
 				else:
 					adviser = "That inventory slot is empty. Buy one from the shop first."
 				return
@@ -1211,6 +1345,11 @@ func _handle_input(event: InputEvent) -> void:
 				else:
 					_buy_building_to_inventory(selected_card)
 			return
+	if placement_item != "":
+		_update_placement_preview(mouse)
+		placement_drag_active = true
+		adviser = "Drag to a blue footprint, then release to place. Right-click cancels."
+		return
 	for i in buildings.size():
 		var b: Dictionary = buildings[i]
 		var collect_icon := _building_center(b) + Vector2(27, -47)
@@ -1234,29 +1373,29 @@ func _handle_input(event: InputEvent) -> void:
 		return
 	if mouse.y >= HUD_BOTTOM:
 		return
-	if placement_item != "":
-		if clicked_grid.x < 0:
-			adviser = "Click inside the city grid to place your building."
-		elif placement_item == "road":
-			_place_road(clicked_grid)
-		else:
-			_place_building(placement_item, clicked_grid, true)
-		return
 	if selected_card == "ape":
-		if inventory["ape"] <= 0:
-			adviser = "Buy a Giant Ape from the shop before deploying it."
+		if build_phase:
+			adviser = "Start the attack phase before deploying a Giant Ape."
 			return
-		inventory["ape"] -= 1
 		var attack_grid := _grid_from_mouse(mouse)
 		if attack_grid.x < 0:
 			adviser = "Deploy the Giant Ape on a city grid cell."
-			inventory["ape"] += 1
+			return
+		if int(resources.get("attack", 0)) <= 0:
+			adviser = "No Giant Ape deployments remain for this attack."
 			return
 		var attack_direction := _attack_direction(attack_grid)
 		var entry_grid := attack_grid - attack_direction
-		monsters.append({"kind": "ape", "hp": APE_HEALTH, "grid": entry_grid, "direction": attack_direction, "pos": _iso(entry_grid), "from_pos": _iso(entry_grid), "to_pos": _iso(entry_grid), "to_grid": entry_grid, "target": -1, "cooldown": 0.3, "move_progress": 1.0, "moving": false, "animation_time": 0.0, "attack_animation": 0.0})
-		adviser = "Giant Ape enters from outside the map and advances in a straight grid line."
-	elif selected_card == "bomb" and resources.coins >= 150:
+		monsters.append({"kind": "ape", "hp": APE_HEALTH, "max_hp": APE_HEALTH, "grid": entry_grid, "direction": attack_direction, "pos": _iso(entry_grid), "from_pos": _iso(entry_grid), "to_pos": _iso(entry_grid), "to_grid": entry_grid, "target": -1, "cooldown": 0.3, "move_progress": 1.0, "moving": false, "animation_time": 0.0, "attack_animation": 0.0})
+		resources["attack"] = int(resources.get("attack", 0)) - 1
+		adviser = "Giant Ape deployed. %d deployments remain this attack." % resources["attack"]
+	elif selected_card == "bomb":
+		if build_phase:
+			adviser = "Start the attack phase before dropping a bomb."
+			return
+		if resources.coins < 150:
+			adviser = "You need 150 coins to drop a bomb."
+			return
 		resources.coins -= 150
 		for i in buildings.size():
 			if _building_center(buildings[i]).distance_to(mouse) < 80.0:
